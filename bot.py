@@ -27,6 +27,7 @@ TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_IDS", "5273553942,8512871505").split(",") if x.strip()
 }
+OWNER_ID = int(os.environ.get("OWNER_ID", "5273553942"))          # только он получает ответ «Служу Мармеладу»
 PACKS_DIR = os.environ.get("PACKS_DIR", "packs")                  # паки из репозитория GitHub
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "uploaded_packs")       # паки, присланные в ЛС
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
@@ -44,6 +45,7 @@ FINAL_TO_CHAT = True
 MAX_LEADERBOARD_ROWS = 50
 PAUSE_MIN, PAUSE_MAX = 3, 60
 MAX_QUESTION_LEN = 288
+MAX_BONUS = 1000          # максимум баллов за один вызов /add
 
 # Баллы
 FIRST_POINTS = 2          # первый правильный ответ
@@ -304,6 +306,31 @@ def player_label(user_id: str, p: dict) -> str:
     return f'<a href="tg://user?id={user_id}">{html.escape(p.get("name") or "Игрок")}</a>'
 
 
+def plural(n: int, one: str, few: str, many: str) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def bonus_total(p: dict) -> int:
+    return sum(b.get("points", 0) for b in p.get("bonus", []))
+
+
+def build_bonus_block() -> str:
+    rows = [(uid, p, bonus_total(p)) for uid, p in quiz_state["scores"].items()]
+    rows = [r for r in rows if r[2] > 0]
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: (-r[2], (r[1].get("name") or "").lower()))
+    lines = ["", "➕ <b>Добавленные баллы:</b>"]
+    for uid, p, total in rows[:MAX_LEADERBOARD_ROWS]:
+        word = plural(total, "дополнительный балл", "дополнительных балла", "дополнительных баллов")
+        lines.append(f"{player_label(uid, p)} — получил {total} {word}")
+    return "\n" + "\n".join(lines)
+
+
 def build_leaderboard(title: str = "🏆 <b>Таблица лидеров:</b>") -> str:
     if not quiz_state["scores"]:
         return "🤷‍♂️ Пока никто не заработал баллов."
@@ -316,10 +343,11 @@ def build_leaderboard(title: str = "🏆 <b>Таблица лидеров:</b>")
     lines = [title, ""]
     for place, (uid, p) in enumerate(rows[:MAX_LEADERBOARD_ROWS], 1):
         mark = medals.get(place, f"{place}.")
-        lines.append(f"{mark} {player_label(uid, p)} — {p['score']} баллов")
+        lines.append(f"{mark} {player_label(uid, p)} — {p['score']} "
+                     f"{plural(p['score'], 'балл', 'балла', 'баллов')}")
     if len(rows) > MAX_LEADERBOARD_ROWS:
         lines.append(f"…и ещё {len(rows) - MAX_LEADERBOARD_ROWS}")
-    return "\n".join(lines)
+    return "\n".join(lines) + build_bonus_block()
 
 
 async def finalize_active_poll() -> None:
@@ -562,7 +590,8 @@ async def cmd_help(message: Message):
         "/next — отправить следующий вопрос (только админ)\n"
         "/automod — включить/выключить AutoMod (только админ)\n"
         "/settings — меню настроек (только админ)\n"
-        "/stats — таблица лидеров в личку (только админ)\n\n"
+        "/stats — таблица лидеров в личку (только админ)\n"
+        "/add <code>ник [ник2 ...] число комментарий</code> — выдать бонусные баллы (только админ)\n\n"
         f"🎯 <b>Баллы:</b> первый правильный +{FIRST_POINTS}, остальные +{OTHER_POINTS}, "
         f"единственный правильный +{SOLO_POINTS}"
     )
@@ -874,6 +903,129 @@ async def on_settings_button(cb: CallbackQuery):
             pass
 
 
+NUMBER_RE = re.compile(r"[\{\(\[]?\+?(\d{1,5})[\}\)\]]?")
+NAME_RE = re.compile(r"@?\w{2,64}")
+
+
+def parse_add_args(text):
+    """'ник ник2 {2} комментарий' -> (имена, баллы, комментарий) или None."""
+    tokens = (text or "").split()
+    names = []
+    for i, tok in enumerate(tokens):
+        m = NUMBER_RE.fullmatch(tok)
+        if m:
+            return names, int(m.group(1)), " ".join(tokens[i + 1:]).strip()
+        names.append(tok)
+    return None
+
+
+def resolve_player(token: str):
+    """Находит игрока по @нику (или по имени, если оно уникально). Возвращает (ключ, новый_ли)."""
+    scores = quiz_state["scores"]
+    name = token.lstrip("@")
+    low = name.lower()
+    for key, p in scores.items():
+        if (p.get("username") or "").lower() == low:
+            return key, False
+    by_name = [k for k, p in scores.items() if (p.get("name") or "").lower() == low]
+    if len(by_name) == 1:
+        return by_name[0], False
+    key = "@" + low
+    scores[key] = {"name": name, "username": name, "score": 0, "bonus": []}
+    return key, True
+
+
+def adopt_manual_entry(uid: str, user) -> None:
+    """Если игроку выдавали баллы по нику до его первого ответа — переносим их на настоящий ID."""
+    if not user.username:
+        return
+    manual = quiz_state["scores"].pop("@" + user.username.lower(), None)
+    if not manual:
+        return
+    existing = quiz_state["scores"].get(uid)
+    if existing:
+        existing["score"] += manual["score"]
+        existing.setdefault("bonus", []).extend(manual.get("bonus", []))
+    else:
+        quiz_state["scores"][uid] = manual
+
+
+ADD_USAGE = (
+    "⚠️ Формат: <code>/add ник [ник2 ...] число комментарий</code>\n"
+    "Пример: <code>/add vasya petya 2 угадали песню</code>"
+)
+
+
+async def do_add(message: Message, args):
+    if not is_admin(message):
+        return
+    parsed = parse_add_args(args)
+    if not parsed:
+        await message.answer(ADD_USAGE, parse_mode="HTML")
+        return
+    names, points, comment = parsed
+
+    if not names:
+        await message.answer("⚠️ Не указан ни один игрок.\n" + ADD_USAGE, parse_mode="HTML")
+        return
+    bad = [n for n in names if not NAME_RE.fullmatch(n)]
+    if bad:
+        await message.answer(
+            f"⚠️ Некорректный ник: {html.escape(bad[0])}\n" + ADD_USAGE, parse_mode="HTML"
+        )
+        return
+    if not 1 <= points <= MAX_BONUS:
+        await message.answer(f"⚠️ Число баллов должно быть от 1 до {MAX_BONUS}.")
+        return
+
+    seen, unique = set(), []
+    for n in names:
+        if n.lstrip("@").lower() not in seen:
+            seen.add(n.lstrip("@").lower())
+            unique.append(n)
+
+    labels, new_labels = [], []
+    for n in unique:
+        key, is_new = resolve_player(n)
+        p = quiz_state["scores"][key]
+        p["score"] += points
+        p.setdefault("bonus", []).append({"points": points, "note": comment})
+        label = player_label(key, p)
+        labels.append(label)
+        if is_new:
+            new_labels.append(label)
+    save_state()
+
+    word = plural(points, "балл", "балла", "баллов")
+    who = ("Игроку " if len(labels) == 1 else "Игрокам ") + ", ".join(labels)
+    by = "" if len(labels) == 1 else "по "
+    text = f"{who} выдано {by}{points} {word}."
+    if comment:
+        text += f" Заметки: {html.escape(comment)}"
+    if new_labels:
+        text += ("\n🆕 Нового игрока в таблице создал: " + ", ".join(new_labels)
+                 + " — проверь, нет ли опечатки в нике.")
+    await message.answer(text, parse_mode="HTML")
+
+
+@dp.message(Command("add"))
+async def cmd_add(message: Message, command: CommandObject):
+    await do_add(message, command.args)
+
+
+@dp.message(F.text.regexp(re.compile(r"^\s*add(?:\s|$)", re.IGNORECASE)))
+async def on_plain_add(message: Message):
+    await do_add(message, message.text.strip()[3:])
+
+
+SALUTE_RE = re.compile(r"^\s*служу\s+мармеладу[\s!.,🫡]*$", re.IGNORECASE)
+
+
+@dp.message(F.text.regexp(SALUTE_RE), F.from_user.id == OWNER_ID)
+async def on_salute(message: Message):
+    await message.answer("Служу Мармеладу, Виктор Майорович!🫡")
+
+
 @dp.poll_answer()
 async def handle_poll_answer(poll_answer: PollAnswer):
     if poll_answer.poll_id != quiz_state["active_poll_id"]:
@@ -889,6 +1041,7 @@ async def handle_poll_answer(poll_answer: PollAnswer):
 
     user = poll_answer.user
     uid = str(user.id)
+    adopt_manual_entry(uid, user)
     correct_users = quiz_state.setdefault("active_correct_users", [])
     if uid in correct_users:
         return
